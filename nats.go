@@ -5,18 +5,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/GoHyperrr/hyperrr/pkg/eventbus"
-	"github.com/GoHyperrr/hyperrr/pkg/locking"
-	"github.com/GoHyperrr/hyperrr/pkg/logger"
-	"github.com/GoHyperrr/hyperrr/pkg/workflow"
+	"github.com/GoHyperrr/mdk"
 	"github.com/google/uuid"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 )
+
+const StateRunning = "RUNNING"
 
 func topicKey(namespace, eventType string) string {
 	if namespace == "" {
@@ -59,7 +59,7 @@ func (b *NATSBus) SetContext(ctx context.Context) {
 }
 
 // Publish publishes an event to NATS.
-func (b *NATSBus) Publish(ctx context.Context, event eventbus.Event) error {
+func (b *NATSBus) Publish(ctx context.Context, event mdk.Event) error {
 	if b.conn == nil {
 		return fmt.Errorf("nats connection is nil")
 	}
@@ -72,15 +72,15 @@ func (b *NATSBus) Publish(ctx context.Context, event eventbus.Event) error {
 }
 
 // Subscribe subscribes to a topic.
-func (b *NATSBus) Subscribe(namespace, eventType string, handler eventbus.EventHandler) (func(), error) {
+func (b *NATSBus) Subscribe(namespace, eventType string, handler mdk.EventHandler) (func(), error) {
 	if b.conn == nil {
 		return nil, fmt.Errorf("nats connection is nil")
 	}
 	subject := topicKey(namespace, eventType)
 	sub, err := b.conn.Subscribe(subject, func(m *nats.Msg) {
-		var event eventbus.Event
+		var event mdk.Event
 		if err := json.Unmarshal(m.Data, &event); err != nil {
-			logger.Error("failed to unmarshal NATS event", "subject", subject, "error", err)
+			slog.Error("failed to unmarshal NATS event", "subject", subject, "error", err)
 			return
 		}
 		
@@ -89,7 +89,7 @@ func (b *NATSBus) Subscribe(namespace, eventType string, handler eventbus.EventH
 		b.mu.Unlock()
 		
 		if err := handler(activeCtx, event); err != nil {
-			logger.Error("nats event handler failed", "subject", subject, "id", event.ID, "error", err)
+			slog.Error("nats event handler failed", "subject", subject, "id", event.ID, "error", err)
 		}
 	})
 	if err != nil {
@@ -174,7 +174,7 @@ func NewNATSLocker(ctx context.Context, nc *nats.Conn, bucketName string) (*NATS
 }
 
 func (l *NATSLocker) getOwner(ctx context.Context) string {
-	if owner, ok := ctx.Value(locking.LockOwnerKey).(string); ok && owner != "" {
+	if owner, ok := ctx.Value(mdk.LockOwnerKey).(string); ok && owner != "" {
 		return owner
 	}
 	return l.ownerID
@@ -216,7 +216,7 @@ func (l *NATSLocker) Acquire(ctx context.Context, key string, ttl time.Duration,
 		}
 
 		if time.Since(start) >= timeout {
-			return false, locking.ErrLockAcquisitionTimeout
+			return false, mdk.ErrLockAcquisitionTimeout
 		}
 
 		select {
@@ -369,7 +369,7 @@ func (s *NATSStore) InitializeExecution(ctx context.Context, execID string, inpu
 	wfState := natsWorkflowState{
 		Input:        input,
 		Steps:        make(map[string]string),
-		OverallState: workflow.StateRunning,
+		OverallState: StateRunning,
 	}
 	data, _ := json.Marshal(wfState)
 	_, err := s.kv.Create(ctx, key, data)
@@ -568,7 +568,7 @@ func (s *NATSStore) IsEventEmitted(ctx context.Context, execID string, eventType
 }
 
 type wrappedLocker struct {
-	locking.Locker
+	mdk.Locker
 	nc *nats.Conn
 }
 
@@ -579,7 +579,7 @@ func (w *wrappedLocker) Close() error {
 }
 
 type wrappedStore struct {
-	workflow.StateStore
+	mdk.StateStore
 	nc *nats.Conn
 }
 
@@ -592,11 +592,11 @@ func (w *wrappedStore) Close() error {
 }
 
 func init() {
-	eventbus.RegisterProvider("nats", func(url string) (eventbus.EventBus, error) {
+	mdk.RegisterEventBusProvider("nats", func(url string) (mdk.EventBusCloser, error) {
 		return NewNATSBus(url)
 	})
 
-	locking.RegisterLocker("nats", func(url string, bucket string) (locking.Locker, error) {
+	mdk.RegisterLocker("nats", func(url string, bucket string) (mdk.Locker, error) {
 		nc, err := nats.Connect(url)
 		if err != nil {
 			return nil, err
@@ -609,7 +609,7 @@ func init() {
 		return &wrappedLocker{Locker: locker, nc: nc}, nil
 	})
 
-	workflow.RegisterStore("nats", func(url string, bucket string) (workflow.StateStore, error) {
+	mdk.RegisterStateStore("nats", func(url string, bucket string) (mdk.StateStore, error) {
 		nc, err := nats.Connect(url)
 		if err != nil {
 			return nil, err
