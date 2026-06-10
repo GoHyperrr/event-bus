@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/rand"
 	"strings"
 	"sync"
 	"time"
@@ -148,6 +149,11 @@ type NATSLocker struct {
 	ownerID string
 }
 
+type lockValue struct {
+	Owner     string    `json:"owner"`
+	ExpiresAt time.Time `json:"expires_at"`
+}
+
 // NewNATSLocker creates a new NATSLocker.
 func NewNATSLocker(ctx context.Context, nc *nats.Conn, bucketName string) (*NATSLocker, error) {
 	if nc == nil {
@@ -185,32 +191,59 @@ func (l *NATSLocker) Acquire(ctx context.Context, key string, ttl time.Duration,
 	lockKey := fmt.Sprintf("lock.%s", key)
 	owner := l.getOwner(ctx)
 
+	backoff := 10 * time.Millisecond
+
 	for {
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
 		expiresAt := time.Now().Add(ttl)
-		valStr := fmt.Sprintf("%s:%s", owner, expiresAt.Format(time.RFC3339Nano))
+		lv := lockValue{
+			Owner:     owner,
+			ExpiresAt: expiresAt,
+		}
+		valBytes, err := json.Marshal(lv)
+		if err != nil {
+			return false, err
+		}
 
 		// Use Put with Create revision check for atomicity
-		_, err := l.kv.Create(ctx, lockKey, []byte(valStr))
+		_, err = l.kv.Create(ctx, lockKey, valBytes)
 		if err == nil {
 			return true, nil
+		}
+		// Only treat KeyExists as a lock conflict (i.e. retry). Return all other errors immediately.
+		if !errors.Is(err, jetstream.ErrKeyExists) {
+			return false, err
 		}
 
 		// Check if it's already locked and if it's expired
 		entry, err := l.kv.Get(ctx, lockKey)
 		if err == nil {
-			val := string(entry.Value())
-			parts := strings.SplitN(val, ":", 2)
-			if len(parts) == 2 {
-				exp, parseErr := time.Parse(time.RFC3339Nano, parts[1])
-				if parseErr == nil && time.Now().After(exp) {
-					// Atomic update to take the expired lock
-					_, err = l.kv.Update(ctx, lockKey, []byte(valStr), entry.Revision())
-					if err == nil {
-						return true, nil
+			var oldLv lockValue
+			parseErr := json.Unmarshal(entry.Value(), &oldLv)
+			expired := false
+			if parseErr == nil {
+				if time.Now().After(oldLv.ExpiresAt) {
+					expired = true
+				}
+			} else {
+				// Fallback to legacy string format if JSON unmarshal fails
+				val := string(entry.Value())
+				parts := strings.SplitN(val, ":", 2)
+				if len(parts) == 2 {
+					exp, legacyParseErr := time.Parse(time.RFC3339Nano, parts[1])
+					if legacyParseErr == nil && time.Now().After(exp) {
+						expired = true
 					}
+				}
+			}
+
+			if expired {
+				// Atomic update to take the expired lock
+				_, err = l.kv.Update(ctx, lockKey, valBytes, entry.Revision())
+				if err == nil {
+					return true, nil
 				}
 			}
 		}
@@ -219,11 +252,23 @@ func (l *NATSLocker) Acquire(ctx context.Context, key string, ttl time.Duration,
 			return false, mdk.ErrLockAcquisitionTimeout
 		}
 
+		// Exponential backoff + jitter:
+		// backoff starting at 10ms, doubling each retry up to maxBackoff 300ms.
+		// jitter: +/- 10%
+		jitter := time.Duration(rand.Intn(int(backoff)/5+1) - int(backoff)/10)
+		sleepTime := backoff + jitter
+		if sleepTime < 5*time.Millisecond {
+			sleepTime = 5 * time.Millisecond
+		}
+
 		select {
 		case <-ctx.Done():
 			return false, ctx.Err()
-		case <-time.After(50 * time.Millisecond):
-			// Retry
+		case <-time.After(sleepTime):
+			backoff *= 2
+			if backoff > 300*time.Millisecond {
+				backoff = 300 * time.Millisecond
+			}
 		}
 	}
 }
@@ -240,11 +285,22 @@ func (l *NATSLocker) Release(ctx context.Context, key string) error {
 		return err
 	}
 
-	val := string(entry.Value())
-	parts := strings.SplitN(val, ":", 2)
-	if len(parts) > 0 && parts[0] == owner {
+	var lv lockValue
+	if err := json.Unmarshal(entry.Value(), &lv); err != nil {
+		// Fallback to legacy string format if JSON unmarshal fails
+		val := string(entry.Value())
+		parts := strings.SplitN(val, ":", 2)
+		if len(parts) > 0 && parts[0] == owner {
+			_, _ = l.kv.Update(ctx, lockKey, []byte("released:"), entry.Revision())
+			_ = l.kv.Delete(ctx, lockKey)
+		}
+		return nil
+	}
+
+	if lv.Owner == owner {
 		// Update value to indicate it's released, using the revision check
-		_, err = l.kv.Update(ctx, lockKey, []byte("released:"), entry.Revision())
+		releasedVal, _ := json.Marshal(lockValue{Owner: "released"})
+		_, err = l.kv.Update(ctx, lockKey, releasedVal, entry.Revision())
 		if err != nil {
 			// Revision mismatch: lock was already overwritten / re-acquired by someone else. Do nothing.
 			return nil
