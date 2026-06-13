@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"log/slog"
 	"math/rand"
+	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -26,13 +28,20 @@ func topicKey(namespace, eventType string) string {
 	return namespace + "." + eventType
 }
 
+type natsSub struct {
+	sub       *nats.Subscription
+	namespace string
+	eventType string
+	handler   string
+}
+
 // NATSBus is a NATS-based event bus.
 type NATSBus struct {
 	conn   *nats.Conn
 	ctx    context.Context
 	cancel context.CancelFunc
 	mu     sync.Mutex
-	subs   []*nats.Subscription
+	subs   []natsSub
 }
 
 // NewNATSBus creates a new NATSBus.
@@ -97,8 +106,15 @@ func (b *NATSBus) Subscribe(namespace, eventType string, handler mdk.EventHandle
 		return nil, err
 	}
 
+	handlerName := runtime.FuncForPC(reflect.ValueOf(handler).Pointer()).Name()
+
 	b.mu.Lock()
-	b.subs = append(b.subs, sub)
+	b.subs = append(b.subs, natsSub{
+		sub:       sub,
+		namespace: namespace,
+		eventType: eventType,
+		handler:   handlerName,
+	})
 	b.mu.Unlock()
 
 	unsubscribe := func() {
@@ -106,7 +122,7 @@ func (b *NATSBus) Subscribe(namespace, eventType string, handler mdk.EventHandle
 		b.mu.Lock()
 		defer b.mu.Unlock()
 		for i, s := range b.subs {
-			if s == sub {
+			if s.sub == sub {
 				b.subs = append(b.subs[:i], b.subs[i+1:]...)
 				break
 			}
@@ -127,7 +143,7 @@ func (b *NATSBus) Close() error {
 	}
 
 	for _, sub := range b.subs {
-		_ = sub.Unsubscribe()
+		_ = sub.sub.Unsubscribe()
 	}
 	b.subs = nil
 
@@ -136,6 +152,22 @@ func (b *NATSBus) Close() error {
 		b.conn = nil
 	}
 	return nil
+}
+
+// Subscribers returns all active subscriptions on this NATS event bus.
+func (b *NATSBus) Subscribers() []mdk.SubscriptionInfo {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	list := make([]mdk.SubscriptionInfo, len(b.subs))
+	for i, s := range b.subs {
+		list[i] = mdk.SubscriptionInfo{
+			Namespace: s.namespace,
+			Type:      s.eventType,
+			Handler:   s.handler,
+		}
+	}
+	return list
 }
 
 // Conn returns the underlying NATS connection.
