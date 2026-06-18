@@ -73,6 +73,9 @@ func (b *NATSBus) Publish(ctx context.Context, event mdk.Event) error {
 	if b.conn == nil {
 		return fmt.Errorf("nats connection is nil")
 	}
+	if event.OccurredAt.IsZero() {
+		event.OccurredAt = time.Now()
+	}
 	data, err := json.Marshal(event)
 	if err != nil {
 		return fmt.Errorf("failed to marshal event: %w", err)
@@ -98,6 +101,12 @@ func (b *NATSBus) Subscribe(namespace, eventType string, handler mdk.EventHandle
 		activeCtx := b.ctx
 		b.mu.Unlock()
 		
+		defer func() {
+			if r := recover(); r != nil {
+				slog.Error("nats event handler panicked", "subject", subject, "id", event.ID, "panic", r)
+			}
+		}()
+
 		if err := handler(activeCtx, event); err != nil {
 			slog.Error("nats event handler failed", "subject", subject, "id", event.ID, "error", err)
 		}
