@@ -3,7 +3,7 @@ module github.com/GoHyperrr/event-bus
 go 1.25.5
 
 require (
-	github.com/GoHyperrr/mdk v0.3.0
+	github.com/GoHyperrr/mdk v0.4.0
 	github.com/google/uuid v1.6.0
 	github.com/nats-io/nats.go v1.52.0
 )
